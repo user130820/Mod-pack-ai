@@ -1,0 +1,377 @@
+name: Build UltraBoost
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - name: Generate project
+        run: |
+          mkdir -p src/main/java/dev/ultraboost/mixin src/main/resources
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          rootProject.name = 'ultraboost'
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.7-SNAPSHOT' }
+          version = '1.0.0'
+          archivesBaseName = 'ultraboost'
+          dependencies {
+            minecraft 'com.mojang:minecraft:1.16.5'
+            mappings 'net.fabricmc:yarn:1.16.5+build.10:v2'
+            modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+          }
+          java {
+            sourceCompatibility = JavaVersion.VERSION_8
+            targetCompatibility = JavaVersion.VERSION_8
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 8 }
+          EOF
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "ultraboost",
+            "version": "1.0.0",
+            "name": "UltraBoost",
+            "description": "Client-side entity occlusion culling, per-type render distance caps and adaptive particle budget. Complements Sodium/Lithium/EBE without duplicating them.",
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": { "client": ["dev.ultraboost.UltraBoost"] },
+            "mixins": ["ultraboost.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.14.0",
+              "minecraft": "1.16.x",
+              "java": ">=8"
+            }
+          }
+          EOF
+          cat > src/main/resources/ultraboost.mixins.json <<'EOF'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "dev.ultraboost.mixin",
+            "compatibilityLevel": "JAVA_8",
+            "client": [
+              "EntityRenderDispatcherMixin",
+              "ParticleManagerMixin",
+              "ParticleManagerAccessor",
+              "MinecraftClientMixin"
+            ],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+          cat > src/main/java/dev/ultraboost/UltraBoost.java <<'EOF'
+          package dev.ultraboost;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.ExperienceOrbEntity;
+          import net.minecraft.entity.ItemEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.hit.HitResult;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.RaycastContext;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.IdentityHashMap;
+          import java.util.Map;
+
+          public final class UltraBoost implements ClientModInitializer {
+            public static Config cfg = new Config();
+            public static int fps = 60;
+            public static boolean panic = false;
+            public static int particleCount = 0;
+
+            private static long windowStart = 0L;
+            private static int windowCasts = 0;
+            private static final Map<Entity, Vis> VIS = new IdentityHashMap<>();
+
+            private static final class Vis {
+              long nextCheck = 0L;
+              boolean visible = true;
+              int blockedStreak = 0;
+            }
+
+            public static final class Config {
+              public boolean enabled = true;
+              public boolean occlusion = true;
+              public double minCullDistance = 8.0;
+              public int recheckMs = 200;
+              public int castsPerWindow = 6;
+              public double itemDistance = 40;
+              public double orbDistance = 32;
+              public double mobDistance = 56;
+              public double otherDistance = 64;
+              public double panicItemDistance = 24;
+              public double panicOrbDistance = 16;
+              public double panicMobDistance = 32;
+              public int particleBudget = 384;
+              public int panicParticleBudget = 96;
+              public int panicFps = 45;
+            }
+
+            @Override
+            public void onInitializeClient() {
+              try {
+                Path p = FabricLoader.getInstance().getConfigDir().resolve("ultraboost.json");
+                Gson g = new GsonBuilder().setPrettyPrinting().create();
+                if (Files.exists(p)) {
+                  Config c = g.fromJson(Files.newBufferedReader(p), Config.class);
+                  if (c != null) cfg = c;
+                } else {
+                  Files.createDirectories(p.getParent());
+                  Files.write(p, g.toJson(cfg).getBytes());
+                }
+              } catch (Throwable t) {
+                System.out.println("[UltraBoost] config fallback: " + t);
+              }
+              System.out.println("[UltraBoost] loaded. occlusion=" + cfg.occlusion + " particleBudget=" + cfg.particleBudget);
+            }
+
+            public static void updatePanic() {
+              if (fps > 0 && fps < cfg.panicFps) panic = true;
+              else if (fps > cfg.panicFps + 10) panic = false;
+            }
+
+            public static boolean particleAllowed() {
+              if (!cfg.enabled) return true;
+              int budget = panic ? cfg.panicParticleBudget : cfg.particleBudget;
+              return particleCount < budget;
+            }
+
+            private static boolean budget() {
+              long now = System.currentTimeMillis();
+              if (now - windowStart > 50L) { windowStart = now; windowCasts = 0; }
+              if (windowCasts >= cfg.castsPerWindow) return false;
+              windowCasts++;
+              return true;
+            }
+
+            private static boolean playerChain(Entity e) {
+              Entity v = e.getVehicle();
+              int guard = 0;
+              while (v != null && guard++ < 8) {
+                if (v instanceof PlayerEntity) return true;
+                v = v.getVehicle();
+              }
+              return hasPlayerPassenger(e, 0);
+            }
+
+            private static boolean hasPlayerPassenger(Entity e, int depth) {
+              if (depth > 3) return false;
+              for (Entity p : e.getPassengerList()) {
+                if (p instanceof PlayerEntity) return true;
+                if (hasPlayerPassenger(p, depth + 1)) return true;
+              }
+              return false;
+            }
+
+            private static boolean exempt(Entity e, MinecraftClient mc) {
+              if (e instanceof PlayerEntity) return true;
+              if (e == mc.cameraEntity) return true;
+              if (e.isGlowing()) return true;
+              if (e.getClass().getName().contains(".projectile.")) return true;
+              HitResult hr = mc.crosshairTarget;
+              if (hr instanceof EntityHitResult && ((EntityHitResult) hr).getEntity() == e) return true;
+              return playerChain(e);
+            }
+
+            private static boolean opaqueBetween(ClientWorld world, Vec3d from, Vec3d to, Entity self) {
+              Vec3d start = from;
+              for (int i = 0; i < 8; i++) {
+                BlockHitResult hit = world.raycast(new RaycastContext(
+                    start, to, RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, self));
+                if (hit.getType() == HitResult.Type.MISS) return false;
+                if (world.getBlockState(hit.getBlockPos()).isOpaque()) return true;
+                Vec3d next = hit.getPos();
+                Vec3d dir = to.subtract(start);
+                double len = dir.length();
+                if (len < 1.0E-4) return false;
+                next = next.add(dir.multiply(1.0E-4 / len));
+                if (next.squaredDistanceTo(start) < 1.0E-8) return false;
+                start = next;
+              }
+              return false;
+            }
+
+            public static boolean allow(Entity e, double camX, double camY, double camZ) {
+              if (!cfg.enabled) return true;
+              MinecraftClient mc = MinecraftClient.getInstance();
+              ClientWorld world = mc.world;
+              if (world == null || e == null) return true;
+              if (exempt(e, mc)) return true;
+
+              Vec3d cam = new Vec3d(camX, camY, camZ);
+              double d2 = e.squaredDistanceTo(cam);
+              double min = cfg.minCullDistance;
+              if (d2 < min * min) return true;
+
+              double cap;
+              if (e instanceof ItemEntity) cap = panic ? cfg.panicItemDistance : cfg.itemDistance;
+              else if (e instanceof ExperienceOrbEntity) cap = panic ? cfg.panicOrbDistance : cfg.orbDistance;
+              else if (e instanceof net.minecraft.entity.LivingEntity) cap = panic ? cfg.panicMobDistance : cfg.mobDistance;
+              else cap = cfg.otherDistance;
+              if (d2 > cap * cap) return false;
+
+              if (!cfg.occlusion || d2 < 64.0) return true;
+
+              long now = System.currentTimeMillis();
+              Vis v = VIS.get(e);
+              if (v == null) {
+                if (VIS.size() > 1024) VIS.entrySet().removeIf(en -> en.getKey().isRemoved());
+                v = new Vis();
+                VIS.put(e, v);
+              }
+              if (e.isRemoved()) { VIS.remove(e); return true; }
+              if (now >= v.nextCheck && budget()) {
+                v.nextCheck = now + cfg.recheckMs;
+                Vec3d target = new Vec3d(e.getX(), e.getEyeY(), e.getZ());
+                boolean blocked = opaqueBetween(world, cam, target, e);
+                if (blocked) {
+                  v.blockedStreak++;
+                  if (v.blockedStreak >= 2) v.visible = false;
+                } else {
+                  v.blockedStreak = 0;
+                  v.visible = true;
+                }
+              }
+              return v.visible;
+            }
+          }
+          EOF
+          cat > src/main/java/dev/ultraboost/mixin/EntityRenderDispatcherMixin.java <<'EOF'
+          package dev.ultraboost.mixin;
+
+          import dev.ultraboost.UltraBoost;
+          import net.minecraft.client.render.Frustum;
+          import net.minecraft.client.render.entity.EntityRenderDispatcher;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(EntityRenderDispatcher.class)
+          public abstract class EntityRenderDispatcherMixin {
+            @Inject(method = "shouldRender", at = @At("HEAD"), cancellable = true)
+            private void ub$shouldRender(Entity entity, Frustum frustum, double x, double y, double z, CallbackInfoReturnable<Boolean> cir) {
+              if (!UltraBoost.allow(entity, x, y, z)) cir.setReturnValue(false);
+            }
+          }
+          EOF
+          cat > src/main/java/dev/ultraboost/mixin/ParticleManagerAccessor.java <<'EOF'
+          package dev.ultraboost.mixin;
+
+          import net.minecraft.client.particle.Particle;
+          import net.minecraft.client.particle.ParticleManager;
+          import net.minecraft.client.particle.ParticleTextureSheet;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Accessor;
+
+          import java.util.Map;
+          import java.util.Queue;
+
+          @Mixin(ParticleManager.class)
+          public interface ParticleManagerAccessor {
+            @Accessor("particles")
+            Map<ParticleTextureSheet, Queue<Particle>> ub$getParticles();
+          }
+          EOF
+          cat > src/main/java/dev/ultraboost/mixin/ParticleManagerMixin.java <<'EOF'
+          package dev.ultraboost.mixin;
+
+          import dev.ultraboost.UltraBoost;
+          import net.minecraft.client.particle.Particle;
+          import net.minecraft.client.particle.ParticleManager;
+          import net.minecraft.client.particle.ParticleTextureSheet;
+          import net.minecraft.particle.ParticleEffect;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          import java.util.Map;
+          import java.util.Queue;
+
+          @Mixin(ParticleManager.class)
+          public abstract class ParticleManagerMixin {
+            @Inject(method = "addParticle(Lnet/minecraft/particle/ParticleEffect;DDDDDD)Lnet/minecraft/client/particle/Particle;", at = @At("HEAD"), cancellable = true)
+            private void ub$add6(ParticleEffect effect, double x, double y, double z, double vx, double vy, double vz, CallbackInfoReturnable<Particle> cir) {
+              if (!UltraBoost.particleAllowed()) cir.setReturnValue(null);
+            }
+
+            @Inject(method = "addParticle(Lnet/minecraft/particle/ParticleEffect;ZDDDDDD)Lnet/minecraft/client/particle/Particle;", at = @At("HEAD"), cancellable = true, require = 0)
+            private void ub$add7(ParticleEffect effect, boolean always, double x, double y, double z, double vx, double vy, double vz, CallbackInfoReturnable<Particle> cir) {
+              if (!UltraBoost.particleAllowed()) cir.setReturnValue(null);
+            }
+
+            @Inject(method = "tick", at = @At("TAIL"))
+            private void ub$tick(CallbackInfo ci) {
+              int n = 0;
+              Map<ParticleTextureSheet, Queue<Particle>> map = ((ParticleManagerAccessor) this).ub$getParticles();
+              for (Queue<Particle> q : map.values()) n += q.size();
+              UltraBoost.particleCount = n;
+              UltraBoost.updatePanic();
+            }
+          }
+          EOF
+          cat > src/main/java/dev/ultraboost/mixin/MinecraftClientMixin.java <<'EOF'
+          package dev.ultraboost.mixin;
+
+          import dev.ultraboost.UltraBoost;
+          import net.minecraft.client.MinecraftClient;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(MinecraftClient.class)
+          public abstract class MinecraftClientMixin {
+            private long ub$frames = 0;
+            private long ub$last = System.currentTimeMillis();
+
+            @Inject(method = "render", at = @At("HEAD"))
+            private void ub$frame(boolean tick, CallbackInfo ci) {
+              ub$frames++;
+              long now = System.currentTimeMillis();
+              if (now - ub$last >= 1000L) {
+                UltraBoost.fps = (int) ub$frames;
+                ub$frames = 0;
+                ub$last = now;
+              }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultraboost-mod
+          path: build/libs/*.jar
